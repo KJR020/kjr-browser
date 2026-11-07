@@ -96,8 +96,47 @@ impl Value {
 
 /// CSS 文字列をパースしてスタイルシートを返す
 pub fn parse(source: &str) -> Stylesheet {
-    let mut parser = Parser { pos: 0, input: source.to_string() };
+    let mut parser = Parser { pos: 0, input: strip_comments(source) };
     Stylesheet { rules: parser.parse_rules() }
+}
+
+/// コメント `/* … */` を取り除く。CSS の仕様でもコメントは字句解析の段階で消え、
+/// 構文解析には一切現れない。ここで落としておけば、セレクタの前・宣言の間・値の中の
+/// どこにコメントがあっても後段は気にしなくてよい。
+/// 文字列 (`"…"` / `'…'`) の中の `/*` はコメントではないので残す
+fn strip_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                out.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                out.push(c);
+            }
+            None if c == '/' && chars.peek() == Some(&'*') => {
+                chars.next();
+                // `*/` まで読み飛ばす (閉じていなければ末尾まで)
+                let mut prev = '\0';
+                for c in chars.by_ref() {
+                    if prev == '*' && c == '/' {
+                        break;
+                    }
+                    prev = c;
+                }
+                // コメントは空白 1 個と同じ扱い (`a/**/b` が `ab` にならないように)
+                out.push(' ');
+            }
+            None => out.push(c),
+        }
+    }
+    out
 }
 
 struct Parser {
@@ -179,12 +218,13 @@ impl Parser {
                 self.consume_char();
                 continue;
             }
+            let start = self.pos;
             let selector = self.parse_selector();
-            if selector.tag_name.is_none() && selector.id.is_none() && selector.classes.is_empty() {
-                // 何も読めなかった場合は 1 文字進めて無限ループを避ける
-                if !self.eof() && self.next_char() != '{' && self.next_char() != ',' {
-                    self.consume_char();
-                }
+            if self.pos == start {
+                // 1 文字も読めなかった場合は 1 文字進めて無限ループを避ける。
+                // 「何も指定しないセレクタ」と区別するため、空かどうかではなく
+                // 読み進めたかどうかで判定する (`*` は空のセレクタとして正しく残す)
+                self.consume_char();
             } else {
                 selectors.push(selector);
             }
@@ -423,5 +463,34 @@ mod tests {
         let names: Vec<&str> =
             sheet.rules[0].declarations.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, vec!["font-size"]);
+    }
+
+    /// コメントがセレクタの前・宣言の間・値の中のどこにあっても無視されること。
+    /// 中に `{` `}` を含むコメントでルールの区切りを見失わないことも確認する
+    #[test]
+    fn ignores_comments_everywhere() {
+        let sheet = parse(
+            "/* ヘッダー { 見出し } */ h1 /* x */ { color: red; /* c */ font-size: 10px /* d */; }",
+        );
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(sheet.rules[0].selectors[0].tag_name.as_deref(), Some("h1"));
+        let names: Vec<_> = sheet.rules[0].declarations.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["color", "font-size"]);
+        assert_eq!(sheet.rules[0].declarations[1].value.to_px(), Some(10.0));
+    }
+
+    /// 文字列の中の `/*` はコメントとして扱わないこと
+    #[test]
+    fn keeps_comment_marker_inside_strings() {
+        assert_eq!(strip_comments(r#"a { content: "/* x */"; }"#), r#"a { content: "/* x */"; }"#);
+    }
+
+    /// 全称セレクタ `*` が「すべての要素に当たるセレクタ」として残ること。
+    /// 何も指定しないセレクタなので、以前は「読めなかった」と誤認して捨てていた
+    #[test]
+    fn keeps_universal_selector() {
+        let sheet = parse("* { color: red; }");
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(sheet.rules[0].selectors[0].specificity(), (0, 0, 0));
     }
 }

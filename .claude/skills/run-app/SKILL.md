@@ -12,7 +12,7 @@ ImageMagick の `import` でスクリーンショットを撮って目視確認�
 
 ```bash
 apt-get install -y libxkbcommon-x11-0 fonts-dejavu-core fonts-ipafont-gothic \
-  xvfb imagemagick x11-utils
+  xvfb imagemagick x11-utils xdotool
 ```
 
 - `libxkbcommon-x11-0` は winit がキーボード処理のために実行時に動的ロードする。

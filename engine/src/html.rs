@@ -40,8 +40,21 @@ pub fn parse(source: &str) -> Node {
 
 /// 中身が空白だけのテキストノードか
 fn is_blank_text(node: &Node) -> bool {
-    matches!(&node.node_type, NodeType::Text(text) if text.trim().is_empty())
+    matches!(&node.node_type, NodeType::Text(text) if text.chars().all(is_html_whitespace))
 }
+
+/// HTML が「空白」として扱う文字。ASCII の 5 種類だけで、
+/// 全角スペース (U+3000) やノーブレークスペース (U+00A0) は含まない。
+/// Rust の `char::is_whitespace` はこれらも空白とみなすので、そのまま使うと
+/// 日本語の字下げに使った全角スペースまで畳まれて消えてしまう
+pub fn is_html_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0C' | '\r')
+}
+
+/// 中身をテキストのまま読む要素 (raw text element)。
+/// `<script>` の中の `if (a < b)` や `<style>` の中の `a > b` を
+/// タグとして解釈してしまわないよう、閉じタグまでを丸ごと 1 つのテキストにする
+const RAW_TEXT_ELEMENTS: &[&str] = &["script", "style"];
 
 /// パーサの状態は「入力文字列」と「今どこまで読んだか (pos)」だけ
 struct Parser {
@@ -85,7 +98,7 @@ impl Parser {
 
     /// 空白を読み飛ばす
     fn consume_whitespace(&mut self) {
-        self.consume_while(char::is_whitespace);
+        self.consume_while(is_html_whitespace);
     }
 
     /// タグ名・属性名に使える文字を読む
@@ -145,7 +158,9 @@ impl Parser {
     /// テキストノード: 次のタグが始まるまでを 1 つの Text にする
     fn parse_text(&mut self) -> Node {
         let text = self.consume_while(|c| c != '<');
-        Node::text(collapse_whitespace(&text))
+        // 空白を畳んでから文字参照を展開する。順序が逆だと、
+        // `&nbsp;` から生まれたノーブレークスペースまで畳まれてしまう
+        Node::text(decode_entities(&collapse_whitespace(&text)))
     }
 
     /// 要素: `<tag attr="val">子...</tag>` をパースする。
@@ -153,7 +168,9 @@ impl Parser {
     fn parse_element(&mut self) -> Node {
         // 開きタグ
         assert_eq!(self.consume_char(), '<');
-        let tag_name = self.parse_name();
+        // HTML のタグ名は大文字小文字を区別しない。小文字に揃えておかないと
+        // `<BR>` が void 要素と認識されず、`<P>` に `p { … }` が当たらない
+        let tag_name = self.parse_name().to_ascii_lowercase();
         let attributes = self.parse_attributes();
 
         // 自己終了タグ `<br/>` と void 要素 `<br>` は子を持たない
@@ -166,8 +183,12 @@ impl Parser {
             return Node::elem(tag_name, attributes, Vec::new());
         }
 
-        // 子ノード (ここが再帰)
-        let children = self.parse_nodes();
+        // 子ノード (ここが再帰)。ただし raw text 要素は中身をタグとして解釈しない
+        let children = if RAW_TEXT_ELEMENTS.contains(&tag_name.as_str()) {
+            self.parse_raw_text(&tag_name)
+        } else {
+            self.parse_nodes()
+        };
 
         // 閉じタグ。タグ名が合わなくても壊れないよう読み捨てる (最低限のエラー耐性)
         if self.starts_with("</") {
@@ -182,6 +203,24 @@ impl Parser {
         Node::elem(tag_name, attributes, children)
     }
 
+    /// `</tag` が現れるまでを、加工せずに 1 つのテキストノードとして読む
+    fn parse_raw_text(&mut self, tag_name: &str) -> Vec<Node> {
+        // ASCII だけを小文字にする変換はバイト位置を変えないので、
+        // 小文字化した文字列で見つけた位置をそのまま元の文字列に使える
+        let rest = &self.input[self.pos..];
+        let end = rest
+            .to_ascii_lowercase()
+            .find(&format!("</{tag_name}"))
+            .unwrap_or(rest.len());
+        let text = rest[..end].to_string();
+        self.pos += end;
+        if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![Node::text(text)]
+        }
+    }
+
     /// 属性列: `attr="val" flag attr2='v'` をパースする
     fn parse_attributes(&mut self) -> HashMap<String, String> {
         let mut attributes = HashMap::new();
@@ -190,7 +229,7 @@ impl Parser {
             if self.eof() || self.next_char() == '>' || self.starts_with("/>") {
                 break;
             }
-            let name = self.parse_name();
+            let name = self.parse_name().to_ascii_lowercase();
             if name.is_empty() {
                 // 壊れた入力で無限ループしないための保険
                 self.consume_char();
@@ -198,7 +237,7 @@ impl Parser {
             }
             let value = if !self.eof() && self.next_char() == '=' {
                 self.consume_char();
-                self.parse_attr_value()
+                decode_entities(&self.parse_attr_value())
             } else {
                 // 値なし属性 (<input disabled> など) は空文字にする
                 String::new()
@@ -235,7 +274,7 @@ pub fn collapse_whitespace(text: &str) -> String {
     let mut out = String::new();
     let mut pending_space = false;
     for c in text.chars() {
-        if c.is_whitespace() {
+        if is_html_whitespace(c) {
             pending_space = true;
         } else {
             if pending_space {
@@ -250,6 +289,72 @@ pub fn collapse_whitespace(text: &str) -> String {
         out.push(' ');
     }
     out
+}
+
+/// 文字参照 (character reference) を展開する。
+/// `&lt;` → `<` のような名前付きのものと、`&#12354;` `&#x3042;` のような
+/// 数値のものがある。本物の仕様には 2000 以上の名前があるが、ここではよく使うものだけ。
+/// 知らない名前はそのまま残す (ブラウザも同じ挙動をする)
+pub fn decode_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let decoded = after.find(';').filter(|&semi| semi <= 10).and_then(|semi| {
+            let name = &after[..semi];
+            let ch = if let Some(num) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+                u32::from_str_radix(num, 16).ok().and_then(char::from_u32)
+            } else if let Some(num) = name.strip_prefix('#') {
+                num.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                named_entity(name)
+            };
+            ch.map(|c| (c, semi))
+        });
+        match decoded {
+            Some((c, semi)) => {
+                out.push(c);
+                rest = &after[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 名前付き文字参照の対応表 (よく使うものだけ)
+fn named_entity(name: &str) -> Option<char> {
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{a0}',
+        "copy" => '©',
+        "reg" => '®',
+        "times" => '×',
+        "middot" => '·',
+        "hellip" => '…',
+        "mdash" => '—',
+        "ndash" => '–',
+        "laquo" => '«',
+        "raquo" => '»',
+        "larr" => '←',
+        "rarr" => '→',
+        "uarr" => '↑',
+        "darr" => '↓',
+        "yen" => '¥',
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -377,5 +482,70 @@ mod tests {
             NodeType::Text(t) => assert_eq!(t, "foo"),
             _ => panic!("expected text node"),
         }
+    }
+
+    /// テキストを取り出すヘルパー
+    fn text_of(node: &crate::dom::Node) -> String {
+        match &node.node_type {
+            NodeType::Text(t) => t.clone(),
+            _ => panic!("expected text node"),
+        }
+    }
+
+    /// タグ名と属性名が小文字に正規化されること。
+    /// `<BR>` が void 要素と認識されないと、後続の `<P>` を子として飲み込んでしまう
+    #[test]
+    fn normalizes_tag_and_attribute_case() {
+        let dom = parse(r#"<HTML><P CLASS="x">a</P><BR><P>b</P></HTML>"#);
+        let tags: Vec<_> = dom.children.iter().filter_map(|n| n.tag_name()).collect();
+        assert_eq!(tags, vec!["p", "br", "p"]);
+        let NodeType::Element(data) = &dom.children[0].node_type else { panic!() };
+        assert_eq!(data.attributes.get("class").map(String::as_str), Some("x"));
+    }
+
+    /// 全角スペースは HTML の空白ではないので、畳まれずに残ること。
+    /// 日本語の字下げに使った全角スペースが消えないことの保証
+    #[test]
+    fn keeps_ideographic_space() {
+        let dom = parse("<html><p>\u{3000}\u{3000}字下げ  と  空白</p></html>");
+        assert_eq!(text_of(&dom.children[0].children[0]), "\u{3000}\u{3000}字下げ と 空白");
+    }
+
+    /// 文字参照が展開されること。`&lt;p&gt;` は文字として表示されるべきで、
+    /// 要素を作ってはいけない
+    #[test]
+    fn decodes_character_references() {
+        let dom = parse("<html><p>&lt;p&gt; &amp; &#12354;&#x3044; &unknown; A&nbsp;B</p></html>");
+        let p = &dom.children[0];
+        assert_eq!(p.children.len(), 1, "&lt; から要素が生まれてはいけない");
+        assert_eq!(text_of(&p.children[0]), "<p> & あい &unknown; A\u{a0}B");
+    }
+
+    /// 属性値の文字参照も展開されること
+    #[test]
+    fn decodes_references_in_attributes() {
+        let dom = parse(r#"<html><a title="Tom &amp; Jerry">x</a></html>"#);
+        let NodeType::Element(data) = &dom.children[0].node_type else { panic!() };
+        assert_eq!(data.attributes.get("title").map(String::as_str), Some("Tom & Jerry"));
+    }
+
+    /// `<script>` の中身はタグとして解釈されないこと。
+    /// JS の比較演算子や文字列内のタグで木が壊れてはいけない
+    #[test]
+    fn treats_script_as_raw_text() {
+        let dom = parse(r#"<html><script>if (a<b) { s = "<p>x</p>"; }</script><p>after</p></html>"#);
+        let script = &dom.children[0];
+        assert_eq!(script.tag_name(), Some("script"));
+        assert_eq!(script.children.len(), 1);
+        assert_eq!(text_of(&script.children[0]), r#"if (a<b) { s = "<p>x</p>"; }"#);
+        assert_eq!(dom.children[1].tag_name(), Some("p"), "後続の要素は兄弟として残る");
+    }
+
+    /// `<style>` の中身は加工せずに残ること (CSS パーサに原文を渡すため)
+    #[test]
+    fn keeps_style_content_verbatim() {
+        let css = "a > b { color: red; }\n  /* c */";
+        let dom = parse(&format!("<html><STYLE>{css}</STYLE></html>"));
+        assert_eq!(text_of(&dom.children[0].children[0]), css);
     }
 }

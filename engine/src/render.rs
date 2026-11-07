@@ -86,7 +86,7 @@ impl Renderer {
         // display:none で消えた要素の前後に空白が 2 つ残るのを防げる。
         // 行頭・行末の空白は表示しない (CSS の空白処理と同じ)
         let text = crate::html::collapse_whitespace(&collect_inline_text(styled));
-        let text = text.trim();
+        let text = text.trim_matches(crate::html::is_html_whitespace);
         if text.is_empty() {
             // テキストを持たないコンテナは、子を順に処理するだけ
             for child in &styled.children {

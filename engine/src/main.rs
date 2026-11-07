@@ -169,6 +169,14 @@ impl ApplicationHandler for App {
     }
 }
 
+/// 文字列の先頭 `max_chars` 文字を返す。
+/// `&s[..400]` のようにバイト位置で切ると、日本語 (UTF-8 で 3 バイト) の
+/// 途中で切れたときに panic する。Rust の文字列は UTF-8 のバイト列なので、
+/// 「n 文字目」と「n バイト目」は一致しない
+fn preview(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
 /// DOM ツリーを標準出力に出す。大きなページでは先頭だけにする
 fn print_dom_summary(dom: &Node) {
     let dump = dom.dump(0);
@@ -200,8 +208,8 @@ fn main() {
 
     // <style> の中身を取り出して、どんな CSS が当たるのか確認する (Phase 3 の学習ポイント)
     let author_css = style::extract_inline_styles(&dom);
-    println!("--- 著者スタイルシート ({} 文字) ---", author_css.len());
-    println!("{}", &author_css[..author_css.len().min(400)]);
+    println!("--- 著者スタイルシート ({} 文字) ---", author_css.chars().count());
+    println!("{}", preview(&author_css, 200));
 
     let fonts = FontStack::load_system_fonts().expect("load fonts");
     let event_loop = EventLoop::new().expect("create event loop");
@@ -216,4 +224,20 @@ fn main() {
         author_stylesheet: css::parse(&author_css),
     };
     event_loop.run_app(&mut app).expect("run event loop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview;
+
+    /// 日本語を含む文字列を、文字の途中で切らずに先頭だけ取り出せること。
+    /// バイト位置で切ると「あ」(3 バイト) の途中で panic する
+    #[test]
+    fn preview_does_not_split_multibyte_chars() {
+        let s = "あいうえお";
+        assert_eq!(preview(s, 2), "あい");
+        assert_eq!(preview(s, 99), "あいうえお");
+        // 旧実装と同じ切り方をすると panic することの確認
+        assert!(std::panic::catch_unwind(|| s[..4].to_string()).is_err());
+    }
 }

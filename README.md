@@ -5,7 +5,7 @@
 URL を受け取ってからピクセルを画面に描くまでの全工程を、Rust で自分の手で実装する。
 OS の WebView やブラウザエンジンは一切使わない。
 
-```
+```text
 URL → [Network] → HTML → [Parser] → DOM → [Style] → スタイルツリー
     → [Layout] → レイアウトツリー → ディスプレイリスト → [Paint] → ピクセル
 ```
@@ -25,7 +25,7 @@ URL → [Network] → HTML → [Parser] → DOM → [Style] → スタイルツ�
 
 ## ディレクトリ構成
 
-```
+```text
 ├── engine/              トイレンダリングエンジン
 │   └── src/
 │       ├── main.rs          イベントループとウィンドウ (Phase 1)
