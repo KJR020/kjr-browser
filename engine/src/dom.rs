@@ -14,6 +14,7 @@
 //! ノードには大きく 2 種類ある:
 //! - **Element**: タグ。名前と属性を持ち、子を持てる
 //! - **Text**: タグに挟まれた生のテキスト。木の葉になる
+//!
 //! (本物の DOM には Comment, Document など他の種類もあるが、まずはこの 2 つで十分)
 
 use std::collections::HashMap;
@@ -39,13 +40,23 @@ pub struct ElementData {
 impl Node {
     /// テキストノードを作る
     pub fn text(data: String) -> Node {
-        Node { node_type: NodeType::Text(data), children: Vec::new() }
+        Node {
+            node_type: NodeType::Text(data),
+            children: Vec::new(),
+        }
     }
 
     /// 要素ノードを作る
-    pub fn elem(tag_name: String, attributes: HashMap<String, String>, children: Vec<Node>) -> Node {
+    pub fn elem(
+        tag_name: String,
+        attributes: HashMap<String, String>,
+        children: Vec<Node>,
+    ) -> Node {
         Node {
-            node_type: NodeType::Element(ElementData { tag_name, attributes }),
+            node_type: NodeType::Element(ElementData {
+                tag_name,
+                attributes,
+            }),
             children,
         }
     }
@@ -65,8 +76,11 @@ impl Node {
         let pad = "  ".repeat(indent);
         let mut out = match &self.node_type {
             NodeType::Element(data) => {
-                let attrs: Vec<String> =
-                    data.attributes.iter().map(|(k, v)| format!(" {k}=\"{v}\"")).collect();
+                let attrs: Vec<String> = data
+                    .attributes
+                    .iter()
+                    .map(|(k, v)| format!(" {k}=\"{v}\""))
+                    .collect();
                 format!("{pad}Element <{}{}>\n", data.tag_name, attrs.join(""))
             }
             NodeType::Text(text) => format!("{pad}Text {:?}\n", text),

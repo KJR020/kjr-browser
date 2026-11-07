@@ -18,14 +18,17 @@ use crate::dom::{Node, NodeType};
 /// HTML 仕様が定める 14 種すべてを列挙する。ここに漏れがあると、
 /// 閉じタグを待ち続けて後続の兄弟要素を子として飲み込んでしまう
 const VOID_ELEMENTS: &[&str] = &[
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
-    "source", "track", "wbr",
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
 ];
 
 /// HTML 文字列をパースして DOM ツリーのルートを返す。
 /// `<html>` 要素が無ければ補って必ず 1 本の木にする (ブラウザも同じことをする)
 pub fn parse(source: &str) -> Node {
-    let mut parser = Parser { pos: 0, input: source.to_string() };
+    let mut parser = Parser {
+        pos: 0,
+        input: source.to_string(),
+    };
     let mut nodes = parser.parse_nodes();
     // 文書のトップレベルには文章の流れ (インラインの文脈) が無いので、
     // ソースの改行やインデント由来の空白ノードは捨ててよい。
@@ -158,9 +161,10 @@ impl Parser {
     /// テキストノード: 次のタグが始まるまでを 1 つの Text にする
     fn parse_text(&mut self) -> Node {
         let text = self.consume_while(|c| c != '<');
-        // 空白を畳んでから文字参照を展開する。順序が逆だと、
-        // `&nbsp;` から生まれたノーブレークスペースまで畳まれてしまう
-        Node::text(decode_entities(&collapse_whitespace(&text)))
+        // 空白はここでは畳まない。`<pre>` のように空白を残す要素があり、
+        // それはスタイルが決まるまで分からないので、畳むのはレイアウトの仕事。
+        // 本物のブラウザの DOM にも、ソースの改行やインデントがそのまま入っている
+        Node::text(decode_entities(&text))
     }
 
     /// 要素: `<tag attr="val">子...</tag>` をパースする。
@@ -263,34 +267,6 @@ impl Parser {
     }
 }
 
-/// HTML の空白処理: 連続する空白 (改行・タブ含む) を半角スペース 1 個にたたむ。
-/// 本来この処理は「行を組み立てるとき」に行全体へ適用されるものなので、
-/// render.rs が連結後のテキストにも同じ関数を使う。
-/// 端の空白も 1 個として保持するのが要点で、これがあるおかげで
-/// `Hello, <strong>world</strong>!` が "Hello, world!" のまま連結できる。
-/// 逆に端を落としてしまうと、描画側で区切りを補う羽目になり
-/// "Hello, world !" のような余計な空白が入り込む
-pub fn collapse_whitespace(text: &str) -> String {
-    let mut out = String::new();
-    let mut pending_space = false;
-    for c in text.chars() {
-        if is_html_whitespace(c) {
-            pending_space = true;
-        } else {
-            if pending_space {
-                out.push(' ');
-                pending_space = false;
-            }
-            out.push(c);
-        }
-    }
-    // 末尾の空白も 1 個だけ残す (空白しか無かった場合は " " になる)
-    if pending_space {
-        out.push(' ');
-    }
-    out
-}
-
 /// 文字参照 (character reference) を展開する。
 /// `&lt;` → `<` のような名前付きのものと、`&#12354;` `&#x3042;` のような
 /// 数値のものがある。本物の仕様には 2000 以上の名前があるが、ここではよく使うものだけ。
@@ -306,7 +282,8 @@ pub fn decode_entities(text: &str) -> String {
         let after = &rest[amp + 1..];
         let decoded = after.find(';').filter(|&semi| semi <= 10).and_then(|semi| {
             let name = &after[..semi];
-            let ch = if let Some(num) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+            let ch = if let Some(num) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X"))
+            {
                 u32::from_str_radix(num, 16).ok().and_then(char::from_u32)
             } else if let Some(num) = name.strip_prefix('#') {
                 num.parse::<u32>().ok().and_then(char::from_u32)
@@ -428,14 +405,13 @@ mod tests {
         assert_eq!(dom.children.len(), 2);
     }
 
-    /// テキスト中の改行やインデントの連続空白が 1 個の半角スペースに
-    /// まとめられること。HTML では空白の連続を 1 個とみなす仕様があり、
-    /// ソースを整形しても表示が変わらないのはこの処理のおかげ
+    /// テキスト中の改行やインデントは、パースの段階では畳まずに原文のまま残すこと。
+    /// 畳むかどうかは `white-space` で要素ごとに決まるので、レイアウトで行う
     #[test]
-    fn collapses_whitespace_in_text() {
+    fn keeps_whitespace_verbatim() {
         let dom = parse("<html><p>a\n   b</p></html>");
         match &dom.children[0].children[0].node_type {
-            NodeType::Text(t) => assert_eq!(t, "a b"),
+            NodeType::Text(t) => assert_eq!(t, "a\n   b"),
             _ => panic!("expected text node"),
         }
     }
@@ -460,7 +436,7 @@ mod tests {
         );
     }
 
-    /// タグの境界にある空白がテキストノードの端に 1 個だけ残ること。
+    /// タグの境界にある空白がテキストノードの端に残ること。
     /// ここを落とすと単語がくっつき、逆に描画側で補うと余計な空白が入る
     #[test]
     fn preserves_boundary_whitespace() {
@@ -499,16 +475,19 @@ mod tests {
         let dom = parse(r#"<HTML><P CLASS="x">a</P><BR><P>b</P></HTML>"#);
         let tags: Vec<_> = dom.children.iter().filter_map(|n| n.tag_name()).collect();
         assert_eq!(tags, vec!["p", "br", "p"]);
-        let NodeType::Element(data) = &dom.children[0].node_type else { panic!() };
+        let NodeType::Element(data) = &dom.children[0].node_type else {
+            panic!()
+        };
         assert_eq!(data.attributes.get("class").map(String::as_str), Some("x"));
     }
 
-    /// 全角スペースは HTML の空白ではないので、畳まれずに残ること。
-    /// 日本語の字下げに使った全角スペースが消えないことの保証
+    /// 全角スペースは HTML の空白ではないこと。
+    /// 日本語の字下げに使った全角スペースが、空白として畳まれてはいけない
     #[test]
-    fn keeps_ideographic_space() {
-        let dom = parse("<html><p>\u{3000}\u{3000}字下げ  と  空白</p></html>");
-        assert_eq!(text_of(&dom.children[0].children[0]), "\u{3000}\u{3000}字下げ と 空白");
+    fn ideographic_space_is_not_html_whitespace() {
+        assert!(!super::is_html_whitespace('\u{3000}'));
+        assert!(!super::is_html_whitespace('\u{a0}'), "&nbsp; も畳まない");
+        assert!(super::is_html_whitespace('\n'));
     }
 
     /// 文字参照が展開されること。`&lt;p&gt;` は文字として表示されるべきで、
@@ -525,20 +504,33 @@ mod tests {
     #[test]
     fn decodes_references_in_attributes() {
         let dom = parse(r#"<html><a title="Tom &amp; Jerry">x</a></html>"#);
-        let NodeType::Element(data) = &dom.children[0].node_type else { panic!() };
-        assert_eq!(data.attributes.get("title").map(String::as_str), Some("Tom & Jerry"));
+        let NodeType::Element(data) = &dom.children[0].node_type else {
+            panic!()
+        };
+        assert_eq!(
+            data.attributes.get("title").map(String::as_str),
+            Some("Tom & Jerry")
+        );
     }
 
     /// `<script>` の中身はタグとして解釈されないこと。
     /// JS の比較演算子や文字列内のタグで木が壊れてはいけない
     #[test]
     fn treats_script_as_raw_text() {
-        let dom = parse(r#"<html><script>if (a<b) { s = "<p>x</p>"; }</script><p>after</p></html>"#);
+        let dom =
+            parse(r#"<html><script>if (a<b) { s = "<p>x</p>"; }</script><p>after</p></html>"#);
         let script = &dom.children[0];
         assert_eq!(script.tag_name(), Some("script"));
         assert_eq!(script.children.len(), 1);
-        assert_eq!(text_of(&script.children[0]), r#"if (a<b) { s = "<p>x</p>"; }"#);
-        assert_eq!(dom.children[1].tag_name(), Some("p"), "後続の要素は兄弟として残る");
+        assert_eq!(
+            text_of(&script.children[0]),
+            r#"if (a<b) { s = "<p>x</p>"; }"#
+        );
+        assert_eq!(
+            dom.children[1].tag_name(),
+            Some("p"),
+            "後続の要素は兄弟として残る"
+        );
     }
 
     /// `<style>` の中身は加工せずに残ること (CSS パーサに原文を渡すため)
